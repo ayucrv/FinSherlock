@@ -33,7 +33,9 @@
 - [Project Structure](#project-structure)
 - [Development](#development)
   - [Running Locally](#running-locally)
+  - [Deployment](#deployment)
   - [Debugging](#debugging)
+- [Known Limitations](#known-limitations)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -103,7 +105,7 @@ FinSherlock is an intelligent financial analysis platform that combines vector-b
 │                                                                     │
 │  ┌──────────────────────────────────────────────────────────────┐ │
 │  │              External Services                                │ │
-│  │  ├─ Groq API (LLM Inference)                                 │ │
+│  │  ├─ Google Gemini API (LLM Inference)                        │ │
 │  │  └─ Hugging Face (Embedding Model)                           │ │
 │  └──────────────────────────────────────────────────────────────┘ │
 │                                                                     │
@@ -163,7 +165,7 @@ User Question → Embedding → Semantic Search → Top-K Retrieval
 
 #### 4. **Context Augmentation & LLM Inference**
 ```
-Retrieved Context + User Question + System Prompt → Groq LLM → Response
+Retrieved Context + User Question + System Prompt → Gemini LLM → Response
 ```
 
 **Prompt Architecture:**
@@ -277,17 +279,77 @@ components/
 **Database:** SQLite + SQLAlchemy ORM  
 **Vector Store:** ChromaDB (persistent)
 
-#### API Routes
+#### API Reference
 
+**`POST /api/v1/reports/upload`**
+Ingests a PDF, extracts text, chunks it, and generates embeddings.
+
+Request: `multipart/form-data`, field `file` (PDF, max size set by `MAX_FILE_SIZE`)
+
+```json
+// 200 OK
+{
+  "id": "3f1e2b90-6b2a-4b3e-9e2a-1a2b3c4d5e6f",
+  "filename": "10-K_2023.pdf",
+  "chunks_count": 45,
+  "embedding_count": 45,
+  "status": "ready"
+}
 ```
-POST   /api/v1/reports/upload         # Ingest PDF, return report_id
-GET    /api/v1/reports/{id}           # Fetch report metadata
-POST   /api/v1/analysis/query          # Submit question, get streaming response
-GET    /api/v1/analysis/{case_id}     # Get investigation case details
-GET    /api/v1/evidence/{case_id}     # Fetch all evidence for case
-GET    /api/v1/timeline/{case_id}     # Get chronological findings
-DELETE /api/v1/reports/{id}           # Delete report + vector embeddings
+
+```json
+// 422 Unprocessable Entity — non-PDF or corrupted file
+{ "detail": "Unsupported file type or unreadable PDF" }
 ```
+
+```json
+// 500 Internal Server Error — extraction failure
+{ "detail": { "error": "...", "traceback": "..." } }
+```
+
+**`GET /api/v1/reports/{id}`**
+Returns report metadata (filename, chunk/embedding counts, upload timestamp). 404 if `id` doesn't exist in `reports`.
+
+**`POST /api/v1/analysis/query`**
+Runs the full RAG pipeline: embed question → retrieve top-k chunks → build prompt → call Gemini → parse + persist finding.
+
+```json
+// Request
+{
+  "report_id": "3f1e2b90-6b2a-4b3e-9e2a-1a2b3c4d5e6f",
+  "question": "What are the key revenue recognition policies and any changes from prior year?"
+}
+```
+
+Response is currently returned as a single JSON payload (not token-streamed over the wire — see Streaming Note below):
+
+```json
+{
+  "answer": "Analyzing revenue policies from MD&A and Note 2...\n\n**Finding:** Revenue Recognition Policy Changed in 2023\nSeverity: MEDIUM\n...",
+  "metrics": { "revenue": "394.3B", "net_income": "96.9B", "cash": "62B", "debt": "108B" },
+  "risks": ["litigation risk mentioned"]
+}
+```
+
+```json
+// 400 — report_id not found or not yet embedded
+{ "detail": "report_id not found or embeddings not ready" }
+```
+
+```json
+// 504 — Gemini request exceeded configured timeout (default 60s)
+{ "detail": "LLM request timed out" }
+```
+
+**`GET /api/v1/analysis/{case_id}`** — Full investigation record (question, answer, findings, risk_score, timestamps).
+
+**`GET /api/v1/evidence/{case_id}`** — All `Finding` rows tied to the case, with `evidence_chunks` and `page_reference` for provenance.
+
+**`GET /api/v1/timeline/{case_id}`** — Findings ordered by `created_at`, for the frontend's chronological investigation log.
+
+**`DELETE /api/v1/reports/{id}`** — Cascades: deletes the SQL `Report` row, its `Investigation`/`Finding` children, and its ChromaDB collection.
+
+> **Streaming note:** The architecture diagram and frontend (`ChatPanel.tsx` typing indicators) are built around streamed responses, but `/analysis/query` currently calls `model.generate_content()` synchronously and returns one JSON blob — there's no `stream=True` + `StreamingResponse`/SSE wiring yet on the FastAPI side. The frontend's typewriter effect (`useTypewriter`) currently simulates streaming client-side over the full string. True token streaming is on the roadmap (see Known Limitations).
 
 #### Service Layer
 
@@ -367,12 +429,78 @@ class Finding(Base):
     confidence: float
 ```
 
-#### Groq Integration
+#### Gemini Integration
 
-- **Model:** `mixtral-8x7b-32768` or `llama-2-70b-chat`
-- **API Mode:** Streaming for real-time UI updates
-- **Context Window:** 32K tokens (sufficient for multi-chunk analysis)
-- **Rate Limits:** Groq Free tier 30k/min tokens
+`FinancialAgent` (`src/agent/financial_agent.py`) wraps `google-generativeai`:
+
+```python
+genai.configure(api_key=api_key)
+self.model = genai.GenerativeModel(
+    'models/gemini-2.5-flash',
+    generation_config=genai.types.GenerationConfig(
+        temperature=0.2,
+        max_output_tokens=2048,
+    )
+)
+```
+
+- **Model:** `models/gemini-2.5-flash`
+- **API Mode:** Synchronous `generate_content()`, called with `request_options={'timeout': 60}`
+- **Generation Config:** `temperature=0.2` (low, favors deterministic/consistent forensic output over creativity), `max_output_tokens=2048`
+- **Prompting strategy:** No `system_instruction` param is used — instead `SYSTEM_PROMPT` + a task-specific prompt (`SUMMARY_PROMPT` / `RISK_PROMPT` / `METRICS_PROMPT` / `INVESTMENT_PROMPT`, selected by keyword match in `_select_prompt()`) are concatenated into one combined prompt string along with the question, extracted metrics, detected risks, and up to the first 12,000 characters of the report text
+- **Rate Limits:** Google AI Studio free-tier quotas apply; see [ai.google.dev](https://ai.google.dev) for current limits
+
+**Retry / error handling gap:** there is currently no retry, backoff, or fallback-model logic around the `generate_content()` call — a transient Gemini error, rate-limit response, or a model being deprecated (as happened with `gemini-1.5-flash`) will propagate straight up as a 500. See Known Limitations below.
+
+> **Model churn note:** Google has retired the entire Gemini 1.0 and 1.5 families, and shut down Gemini 2.0 Flash / Flash-Lite as of June 1, 2026 — all now return `404 models/... is not found`. `GEMINI_MODEL` is exposed as an env var specifically so the model string can be swapped without a code change. Before redeploying after a 404, hit `GET https://generativelanguage.googleapis.com/v1beta/models?key=YOUR_KEY` to confirm which models your key currently has `generateContent` access to.
+
+#### Request Sequence (`/api/v1/analysis/query`)
+
+```
+Client                FastAPI              AnalysisService         ChromaDB        FinancialAgent          Gemini API
+  │  POST question        │                       │                   │                   │                    │
+  │──────────────────────>│                       │                   │                   │                    │
+  │                        │──analyze()───────────>│                   │                   │                    │
+  │                        │                       │──embed(question)─>│                   │                    │
+  │                        │                       │<──top-k chunks────│                   │                    │
+  │                        │                       │──extract_key_metrics(report_text)     │                    │
+  │                        │                       │──detect_red_flags(report_text)        │                    │
+  │                        │                       │──analyze(report_text, question)──────>│                    │
+  │                        │                       │                   │                   │──generate_content─>│
+  │                        │                       │                   │                   │<──response─────────│
+  │                        │                       │<──{answer, metrics, risks}─────────────│                    │
+  │                        │<──JSON response───────│                   │                   │                    │
+  │<───────────────────────│                       │                   │                   │                    │
+```
+
+Note this is question-scoped retrieval against the report's chunks in ChromaDB, combined with two independent rule-based passes (`extract_key_metrics`, `detect_red_flags` in `src/agent/tools.py`) that run over the raw report text rather than the retrieved chunks — the LLM call receives both the semantically retrieved context and these deterministic extractions in the same prompt.
+
+#### Configuration Reference
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `GEMINI_API_KEY` | Yes | — | Google AI Studio API key; raises `ValueError` on startup if unset |
+| `GEMINI_MODEL` | No | `gemini-2.5-flash` (hardcoded, not yet read from env in current code) | Gemini model identifier — see Model Churn Note above |
+| `DATABASE_URL` | No | `sqlite:///./app.db` | SQLAlchemy connection string |
+| `VECTOR_DB_PATH` | No | `./vector_db` | ChromaDB persistent storage path |
+| `EMBEDDING_MODEL` | No | `sentence-transformers/all-MiniLM-L6-v2` | HuggingFace model id for embeddings |
+| `HOST` / `PORT` | No | `0.0.0.0` / `8000` | Uvicorn bind address |
+| `LOG_LEVEL` | No | `INFO` | Python logging level |
+| `WORKERS` | No | `4` | Uvicorn worker count (not applicable when running with `--reload`) |
+| `ALLOWED_ORIGINS` | No | — | Comma-separated CORS allowlist |
+| `MAX_FILE_SIZE` | No | `50000000` (50MB) | Upload size limit in bytes |
+| `TEMP_UPLOAD_DIR` | No | `./temp_uploads` | Scratch directory for uploaded PDFs before chunking |
+
+> Currently `GEMINI_MODEL` is documented as an env var but the model string is hardcoded in `financial_agent.py` (`'models/gemini-2.5-flash'`). To make this actually configurable, change the constructor to `genai.GenerativeModel(os.getenv("GEMINI_MODEL", "models/gemini-2.5-flash"), ...)`.
+
+<a name="known-limitations"></a>
+#### Known Limitations
+
+- **No true token streaming** on `/analysis/query` despite the frontend's typewriter UI implying it — see the Streaming note above.
+- **No retry/backoff around Gemini calls.** A rate limit (429) or transient timeout currently surfaces as a raw 500 to the client instead of being retried or gracefully degraded.
+- **Model name is hardcoded**, not read from `GEMINI_MODEL` env var yet, despite that variable being documented — a config/code mismatch worth fixing before this goes further.
+- **`extract_key_metrics` / `detect_red_flags`** run against the full report text (or a slice of it), not the semantically retrieved chunks — so at large document sizes, this deterministic layer isn't scoped by the RAG retrieval step and could miss or duplicate signal relative to what the LLM actually sees.
+- **No automated test suite** currently checked into the repo (unit tests for chunking, retrieval ranking, or prompt assembly would be a natural next addition).
 
 ---
 
@@ -399,7 +527,7 @@ class Finding(Base):
 | **Database** | SQLite, SQLAlchemy ORM |
 | **Vector DB** | ChromaDB (persistent JSON) |
 | **Embeddings** | Sentence Transformers (all-MiniLM-L6-v2) |
-| **LLM** | Groq API (inference) |
+| **LLM** | Google Gemini API (inference) |
 | **Text Processing** | PyMuPDF (PDF), LangChain (chunking) |
 | **Validation** | Pydantic |
 | **Task Queue** | Optional (Celery if async processing needed) |
@@ -422,7 +550,7 @@ class Finding(Base):
 - **Node.js 18+** — Frontend build tooling
 - **npm** or **yarn** — Package management
 - **Git** — Version control
-- **Groq API Key** — [Get free key](https://console.groq.com/keys)
+- **Google Gemini API Key** — [Get free key](https://aistudio.google.com/app/apikey)
 
 ### Backend Setup
 
@@ -447,24 +575,24 @@ pip install -r requirements.txt
 
 **requirements.txt contents:**
 ```
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
-chromadb>=0.4.0
-python-dotenv>=1.0.0
-langchain>=0.1.0
-langchain-community>=0.0.1
-langchain-groq>=0.1.0
-pymupdf>=1.23.0
-sqlalchemy>=2.0.0
-pydantic>=2.0.0
-python-multipart>=0.0.6
-requests>=2.31.0
-beautifulsoup4>=4.12.0
-httpx>=0.25.0
-pandas>=2.0.0
-numpy>=1.24.0
-sentence-transformers>=2.2.0
-yfinance>=0.2.0
+fastapi
+uvicorn
+chromadb
+python-dotenv
+langchain
+langchain-community
+pymupdf
+sqlalchemy
+pydantic
+python-multipart
+requests
+beautifulsoup4
+httpx
+pandas
+numpy
+sentence-transformers
+yfinance
+google-generativeai>=0.8.5
 ```
 
 #### 4. Set environment variables
@@ -475,7 +603,7 @@ cp .env.example .env.local
 
 **Required environment variables:**
 ```env
-GROQ_API_KEY=your-groq-api-key-here
+GEMINI_API_KEY=your-gemini-api-key-here
 DATABASE_URL=sqlite:///./app.db
 VECTOR_DB_PATH=./vector_db
 LOG_LEVEL=INFO
@@ -534,8 +662,8 @@ Complete `.env.example` template:
 **Backend (`backend/.env.example`):**
 ```env
 # LLM Configuration
-GROQ_API_KEY=gsk_your_key_here
-GROQ_MODEL=mixtral-8x7b-32768
+GEMINI_API_KEY=your_gemini_key_here
+GEMINI_MODEL=gemini-2.5-flash
 
 # Database
 DATABASE_URL=sqlite:///./app.db
@@ -646,7 +774,7 @@ Question embedding → ChromaDB similarity search (top-5 chunks)
 
 **Step 4: LLM Analysis**
 ```
-Retrieved chunks + question + system prompt → Groq LLM
+Retrieved chunks + question + system prompt → Gemini LLM
                                                ↓
                          LLM generates forensic analysis
 ```
@@ -749,7 +877,7 @@ finsherlock/
 │   │   │   ├── chunker.py         # Text splitting logic
 │   │   │   ├── vector_store.py    # ChromaDB wrapper
 │   │   │   ├── analysis.py        # RAG + LLM orchestration
-│   │   │   └── llm.py             # Groq API client
+│   │   │   └── llm.py             # Gemini API client
 │   │   │
 │   │   ├── rag/
 │   │   │   ├── vector_store.py    # VectorStore class
@@ -805,6 +933,19 @@ npm run dev
 
 Open `http://localhost:3000` in your browser.
 
+### Deployment
+
+**Backend (Hugging Face Spaces, Docker SDK):**
+- The Space builds from the `Dockerfile` in `backend/`, exposing Uvicorn on the port HF Spaces assigns via `$PORT`
+- Secrets (`GEMINI_API_KEY`, etc.) are set via the Space's **Settings → Repository secrets**, not committed to the repo
+- ChromaDB's persistent store and SQLite's `app.db` live on the Space's ephemeral filesystem by default — **data does not survive a Space restart/rebuild** unless persistent storage is explicitly enabled on a paid Space tier. For anything beyond a demo, point `DATABASE_URL` and `VECTOR_DB_PATH` at external storage instead.
+- CORS: `ALLOWED_ORIGINS` must include the deployed Vercel frontend URL, or browser requests from production will fail preflight
+
+**Frontend (Vercel):**
+- `NEXT_PUBLIC_API_URL` must point at the HF Space's public URL (e.g. `https://acyy49-finsherlock.hf.space`), not `localhost`, for production builds
+- Since HF Spaces can cold-start after inactivity, expect a first-request latency spike in production — consider a lightweight `/health` polling ping if this matters for your use case
+
+**Keeping HF Spaces and GitHub in sync:** if the Space is a separate git remote from the GitHub repo (rather than mirrored via CI), changes pushed directly to the Space will not appear in GitHub and vice versa. Treat GitHub as the source of truth and push the same commit to both remotes, or wire up a GitHub Action that deploys to the Space on push to `main`.
 
 ---
 
@@ -844,9 +985,8 @@ This project is licensed under the **MIT License** — see the [LICENSE](LICENSE
 
 ## Acknowledgments
 
-- **Groq** — Fast LLM inference API
+- **Google Gemini** — LLM inference API
 - **ChromaDB** — Vector database
 - **Sentence Transformers** — Embedding models
 - **FastAPI** — Modern Python web framework
 - **Next.js** — React framework for production
-
